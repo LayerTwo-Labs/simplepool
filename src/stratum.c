@@ -2249,7 +2249,11 @@ static int submit_with_job(stratum_server_t *s, stratum_conn_t *c, cJSON *id,
     if (share_dedupe_check_and_add(s, hash_be)) {
         free(cb);
         LOG_INFO("stratum: reject from worker '%s' - Reason: duplicate share "
-                 "(hash already credited)", c->worker_name);
+                 "(hash already credited) [en1=%02x%02x%02x%02x job=%s]",
+                 c->worker_name,
+                 c->extranonce1[0], c->extranonce1[1],
+                 c->extranonce1[2], c->extranonce1[3],
+                 job->job_id);
         if (s->cfg.on_reject) {
             s->cfg.on_reject(s->cfg.ctx, c->worker_name, now_ms(),
                              "duplicate share");
