@@ -130,6 +130,10 @@ typedef struct {
     int             last_height;
     char            last_prev_hash[65];
     uint64_t        last_built_ms;
+    /* Content of the last PUBLISHED job, so a refresh can tell "the template
+     * actually changed" from "only the clock moved". */
+    size_t          last_tx_count;
+    int64_t         last_cb_value;
 
     /* Live PPS rate, refreshed whenever a new template arrives. Read on the
      * share path, so it is an atomic double rather than taking `lock` —
@@ -169,6 +173,14 @@ typedef struct {
 /* How long to accumulate share difficulty before turning it into a rate.
  * Long enough to be stable, short enough that a pool starting up is measured
  * within a minute. */
+/* How often a job may be republished when the template's CONTENT changed --
+ * new transactions and their fees. Unchanged from the historical cadence. */
+#define JOB_REFRESH_MS      30000
+/* How long a job may stand when NOTHING changed but the clock. A republish
+ * then buys only a fresher ntime, and costs every connected miner a job
+ * switch, so it is rare on purpose. A new tip ignores both of these. */
+#define JOB_STALE_NTIME_MS  120000
+
 #define HASHRATE_WINDOW_MS 60000
 
 /* The rate this proxy will credit at: the operator's override verbatim if
@@ -1054,8 +1066,27 @@ static void *tip_watcher(void *arg) {
             strcmp(t->prev_hash_hex, s->last_prev_hash) != 0) {
             need_rebuild = 1;
             new_tip = 1;
-        } else if (now_ms() - s->last_built_ms > 30000) {
-            /* Periodic refresh for new ntime + included txs. */
+        } else if (now_ms() - s->last_built_ms > JOB_REFRESH_MS &&
+                   (t->tx_count != s->last_tx_count ||
+                    t->coinbase_value_sats != s->last_cb_value)) {
+            /* The template's content moved: republish on the usual cadence to
+             * pick up the new transactions and their fees. */
+            need_rebuild = 1;
+        } else if (now_ms() - s->last_built_ms > JOB_STALE_NTIME_MS) {
+            /* Nothing changed but the clock, so this republish exists only to
+             * keep ntime fresh -- and it is deliberately rare.
+             *
+             * Every published job is a job switch for every connected miner,
+             * and many restart their extranonce2 sweep on one, which is how
+             * the same header gets re-derived and then rejected as a duplicate
+             * share. On a quiet chain the old cadence sent 44 job ids in 22
+             * minutes against a single unchanged template: 43 job switches
+             * that could not win a block the 44th would not have won.
+             *
+             * Nothing is lost by waiting. clean_jobs is false on a refresh so
+             * the previous job stays valid, and miners roll ntime themselves
+             * within the window the template allows. A new tip is unaffected:
+             * that is the branch above, and it still publishes immediately. */
             need_rebuild = 1;
         }
         pthread_mutex_unlock(&s->lock);
@@ -1109,6 +1140,8 @@ static void *tip_watcher(void *arg) {
             snprintf(s->last_prev_hash, sizeof s->last_prev_hash, "%s",
                      t->prev_hash_hex);
             s->last_built_ms = now_ms();
+            s->last_tx_count = t->tx_count;
+            s->last_cb_value = t->coinbase_value_sats;
             pthread_mutex_unlock(&s->lock);
             LOG_INFO("new job: height=%d prev=%.16s... txs=%zu clean_jobs=%s",
                      t->height, t->prev_hash_hex, t->tx_count,
